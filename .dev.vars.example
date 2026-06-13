@@ -1,0 +1,6 @@
+ADMIN_PASSWORD_HASH=generate-with-npm-run-password:hash
+SESSION_SECRET=replace-with-at-least-32-random-characters
+RESEND_API_KEY=
+ALERT_EMAIL=you@example.com
+ALERT_FROM=Beacon <onboarding@resend.dev>
+ENCRYPTION_KEY=replace-with-32-or-more-random-characters

@@ -1,0 +1,209 @@
+import type { BrowserWorker, Locator, Page } from "@cloudflare/playwright";
+import {
+  classifyJourneyFailure,
+  type JourneyLocator,
+  type JourneyStep,
+} from "../domain/journeys";
+
+const JOURNEY_TIMEOUT_MS = 55_000;
+
+export interface JourneyPage {
+  navigate(url: string): Promise<void>;
+  click(locator: JourneyLocator): Promise<void>;
+  fill(locator: JourneyLocator, value: string): Promise<void>;
+  select(locator: JourneyLocator, value: string): Promise<void>;
+  waitFor(locator: JourneyLocator): Promise<void>;
+  waitForUrl(value: string): Promise<void>;
+  assertText(value: string): Promise<void>;
+  assertVisible(locator: JourneyLocator): Promise<void>;
+  assertUrl(value: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface ExecutableJourney {
+  id: number;
+  siteId: number;
+  name: string;
+  sandboxHosts: string[];
+  steps: JourneyStep[];
+  secrets: Record<string, string>;
+}
+
+export interface JourneyRunResult {
+  journeyId: number;
+  checkedAt: string;
+  runKey: string;
+  manual: boolean;
+  state: "healthy" | "down" | "unknown";
+  message: string;
+  failedStep: number | null;
+  durationMs: number;
+  artifactUrl: string | null;
+}
+
+export interface JourneyRepository {
+  recordJourneyResult(input: JourneyRunResult): Promise<boolean>;
+  createOperationalWarning(
+    kind: string,
+    message: string,
+    siteId?: number | null,
+    occurredAt?: string,
+  ): Promise<void>;
+}
+
+interface BrowserRuntime {
+  openPage(): Promise<JourneyPage>;
+  now?: () => number;
+}
+
+async function executeStep(page: JourneyPage, step: JourneyStep, secrets: Record<string, string>) {
+  switch (step.type) {
+    case "navigate":
+      return page.navigate(step.url);
+    case "click":
+      return page.click(step.locator);
+    case "fill": {
+      const value = step.secretKey ? secrets[step.secretKey] : step.value;
+      if (value === undefined) throw new Error(`Missing secret value "${step.secretKey}"`);
+      return page.fill(step.locator, value);
+    }
+    case "select":
+      return page.select(step.locator, step.value);
+    case "waitFor":
+      return page.waitFor(step.locator);
+    case "waitForUrl":
+      return page.waitForUrl(step.value);
+    case "assertText":
+      return page.assertText(step.value);
+    case "assertVisible":
+      return page.assertVisible(step.locator);
+    case "assertUrl":
+      return page.assertUrl(step.value);
+  }
+}
+
+export class JourneyRunner {
+  constructor(
+    private readonly repository: JourneyRepository,
+    private readonly runtime: BrowserRuntime,
+    private readonly timeoutMs = JOURNEY_TIMEOUT_MS,
+  ) {}
+
+  async run(
+    journey: ExecutableJourney,
+    options: { checkedAt: Date; runKey: string; manual: boolean },
+  ): Promise<JourneyRunResult> {
+    const started = this.runtime.now?.() ?? Date.now();
+    let page: JourneyPage | null = null;
+    let failedStep: number | null = null;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      page = await this.runtime.openPage();
+      await Promise.race([
+        (async () => {
+          for (let index = 0; index < journey.steps.length; index += 1) {
+            failedStep = index;
+            await executeStep(page!, journey.steps[index], journey.secrets);
+          }
+        })(),
+        new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error("Journey timed out")), this.timeoutMs);
+        }),
+      ]);
+      failedStep = null;
+      const result: JourneyRunResult = {
+        journeyId: journey.id,
+        checkedAt: options.checkedAt.toISOString(),
+        runKey: options.runKey,
+        manual: options.manual,
+        state: "healthy",
+        message: "Journey completed",
+        failedStep: null,
+        durationMs: Math.max(0, (this.runtime.now?.() ?? Date.now()) - started),
+        artifactUrl: null,
+      };
+      await this.repository.recordJourneyResult(result);
+      return result;
+    } catch (error) {
+      const failure = classifyJourneyFailure(error, page ? failedStep : null);
+      const result: JourneyRunResult = {
+        journeyId: journey.id,
+        checkedAt: options.checkedAt.toISOString(),
+        runKey: options.runKey,
+        manual: options.manual,
+        state: failure.state,
+        message: failure.message,
+        failedStep: failure.failedStep,
+        durationMs: Math.max(0, (this.runtime.now?.() ?? Date.now()) - started),
+        artifactUrl: null,
+      };
+      await this.repository.recordJourneyResult(result);
+      if (failure.operational) {
+        await this.repository.createOperationalWarning(
+          "browser_run",
+          failure.message,
+          journey.siteId,
+          options.checkedAt.toISOString(),
+        );
+      }
+      return result;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      await page?.close().catch(() => undefined);
+    }
+  }
+}
+
+function playwrightLocator(page: Page, locator: JourneyLocator): Locator {
+  switch (locator.strategy) {
+    case "role":
+      return page.getByRole(locator.value as never, { name: locator.name });
+    case "label":
+      return page.getByLabel(locator.value);
+    case "text":
+      return page.getByText(locator.value);
+    case "testId":
+      return page.getByTestId(locator.value);
+    case "css":
+      return page.locator(locator.value);
+  }
+}
+
+export async function openCloudflareJourneyPage(binding: BrowserWorker): Promise<JourneyPage> {
+  const { launch } = await import("@cloudflare/playwright");
+  const browser = await launch(binding);
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10_000);
+  return {
+    navigate: async (url) => {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+    },
+    click: async (locator) => {
+      await playwrightLocator(page, locator).click();
+    },
+    fill: async (locator, value) => {
+      await playwrightLocator(page, locator).fill(value);
+    },
+    select: async (locator, value) => {
+      await playwrightLocator(page, locator).selectOption(value);
+    },
+    waitFor: async (locator) => {
+      await playwrightLocator(page, locator).waitFor({ state: "visible" });
+    },
+    waitForUrl: async (value) => {
+      await page.waitForURL(value);
+    },
+    assertText: async (value) => {
+      await page.getByText(value).waitFor({ state: "visible" });
+    },
+    assertVisible: async (locator) => {
+      await playwrightLocator(page, locator).waitFor({ state: "visible" });
+    },
+    assertUrl: async (value) => {
+      if (!page.url().includes(value)) throw new Error(`Expected URL to include "${value}"`);
+    },
+    close: async () => {
+      await browser.close();
+    },
+  };
+}

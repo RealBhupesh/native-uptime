@@ -1,0 +1,117 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  JourneyRunner,
+  type JourneyPage,
+  type JourneyRepository,
+  type JourneyRunResult,
+} from "../src/worker/services/journey-runner";
+
+function repository(): JourneyRepository & { result?: JourneyRunResult } {
+  return {
+    async recordJourneyResult(input) {
+      this.result = input;
+      return true;
+    },
+    async createOperationalWarning() {},
+  };
+}
+
+function page(): JourneyPage & { actions: string[] } {
+  return {
+    actions: [],
+    async navigate(url) {
+      this.actions.push(`navigate:${url}`);
+    },
+    async click(locator) {
+      this.actions.push(`click:${locator.strategy}:${locator.value}`);
+    },
+    async fill(locator, value) {
+      this.actions.push(`fill:${locator.value}:${value}`);
+    },
+    async select(locator, value) {
+      this.actions.push(`select:${locator.value}:${value}`);
+    },
+    async waitFor(locator) {
+      this.actions.push(`wait:${locator.strategy}:${locator.value}`);
+    },
+    async waitForUrl(value) {
+      this.actions.push(`wait-url:${value}`);
+    },
+    async assertText(value) {
+      this.actions.push(`assert-text:${value}`);
+    },
+    async assertVisible(locator) {
+      this.actions.push(`assert-visible:${locator.value}`);
+    },
+    async assertUrl(value) {
+      this.actions.push(`assert-url:${value}`);
+    },
+    async close() {},
+  };
+}
+
+describe("JourneyRunner", () => {
+  it("executes ordered steps and resolves encrypted secret placeholders", async () => {
+    const repo = repository();
+    const fakePage = page();
+    const runner = new JourneyRunner(repo, {
+      openPage: vi.fn().mockResolvedValue(fakePage),
+    });
+    const result = await runner.run(
+      {
+        id: 5,
+        siteId: 1,
+        name: "Checkout",
+        sandboxHosts: ["sandbox.example.com"],
+        steps: [
+          { type: "navigate", url: "https://sandbox.example.com/checkout" },
+          { type: "fill", locator: { strategy: "label", value: "Card" }, secretKey: "card" },
+          { type: "click", locator: { strategy: "role", value: "button", name: "Pay" } },
+          { type: "assertText", value: "Order complete" },
+        ],
+        secrets: { card: "4242424242424242" },
+      },
+      { checkedAt: new Date("2026-06-13T10:00:00.000Z"), runKey: "journey:5:hour", manual: false },
+    );
+    expect(result.state).toBe("healthy");
+    expect(fakePage.actions).toEqual([
+      "navigate:https://sandbox.example.com/checkout",
+      "fill:Card:4242424242424242",
+      "click:role:button",
+      "assert-text:Order complete",
+    ]);
+  });
+
+  it("records target step failures as down and platform failures as operational unknown", async () => {
+    const targetRepo = repository();
+    const targetPage = page();
+    targetPage.assertText = vi.fn().mockRejectedValue(new Error("assertion failed"));
+    const target = new JourneyRunner(targetRepo, {
+      openPage: vi.fn().mockResolvedValue(targetPage),
+    });
+    await target.run(
+      {
+        id: 1,
+        siteId: 1,
+        name: "Target",
+        sandboxHosts: ["sandbox.example.com"],
+        steps: [{ type: "assertText", value: "Done" }],
+        secrets: {},
+      },
+      { checkedAt: new Date(), runKey: "target", manual: false },
+    );
+    expect(targetRepo.result).toMatchObject({ state: "down", failedStep: 0 });
+
+    const platformRepo = repository();
+    const warning = vi.spyOn(platformRepo, "createOperationalWarning");
+    const platform = new JourneyRunner(platformRepo, {
+      openPage: vi.fn().mockRejectedValue(new Error("Browser binding unavailable")),
+    });
+    await platform.run(
+      { id: 2, siteId: 1, name: "Platform", sandboxHosts: [], steps: [], secrets: {} },
+      { checkedAt: new Date(), runKey: "platform", manual: false },
+    );
+    expect(platformRepo.result).toMatchObject({ state: "unknown", failedStep: null });
+    expect(warning).toHaveBeenCalled();
+  });
+});
